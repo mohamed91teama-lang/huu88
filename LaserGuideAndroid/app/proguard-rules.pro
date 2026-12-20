@@ -1,0 +1,3 @@
+-keep class com.serenegiant.** { *; }
+-keep class com.herohan.** { *; }
+-keep class org.opencv.** { *; }
