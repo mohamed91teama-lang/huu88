@@ -2,7 +2,8 @@ package com.mteama.laserguide
 
 import android.content.Context
 import android.hardware.usb.UsbDevice
-import com.serenegiant.usb.USBMonitor
+import com.herohan.uvcapp.CameraHelper
+import com.herohan.uvcapp.ICameraHelper
 import com.serenegiant.usb.UVCCamera
 import org.opencv.core.CvType
 import org.opencv.core.Mat
@@ -10,24 +11,22 @@ import org.opencv.imgproc.Imgproc
 import java.nio.ByteBuffer
 
 /**
- * Manages USB OTG (UVC) cameras ("Auto G") automatically.
- * Detects connected UVC devices, requests USB permission, opens the selected
- * camera at 960x720 (or closest supported resolution), and delivers BGR OpenCV
- * Mat frames to the callback.
+ * Manages USB OTG (UVC) cameras ("Auto G") automatically using
+ * com.herohan:UVCAndroid:1.0.13 (CameraHelper API).
  */
 class OtgCameraManager(
-    private val context: Context,
+    @Suppress("UNUSED_PARAMETER") private val context: Context,
     private val onDevicesChanged: (List<UsbDevice>) -> Unit,
     private val onFrameBgr: (Mat) -> Unit,
     private val onDisconnected: () -> Unit
 ) {
-    private var usbMonitor: USBMonitor? = null
-    private var uvcCamera: UVCCamera? = null
+    private var cameraHelper: CameraHelper? = null
     private var isOpen = false
-    private val lock = Any()
+    private var currentWidth = 640
+    private var currentHeight = 480
 
     val connectedDevices: List<UsbDevice>
-        get() = usbMonitor?.deviceList?.filter { isUvcDevice(it) } ?: emptyList()
+        get() = cameraHelper?.deviceList?.filter { isUvcDevice(it) } ?: emptyList()
 
     private fun isUvcDevice(device: UsbDevice): Boolean {
         if (device.deviceClass == 239 && device.deviceSubclass == 2) return true
@@ -37,89 +36,48 @@ class OtgCameraManager(
         return false
     }
 
-    private val deviceListener = object : USBMonitor.OnDeviceConnectListener {
+    private val stateCallback = object : ICameraHelper.StateCallback {
         override fun onAttach(device: UsbDevice) {
             if (!isUvcDevice(device)) return
-            val list = connectedDevices
-            onDevicesChanged(list)
-            // Automatically request permission for the newly attached OTG camera
-            usbMonitor?.requestPermission(device)
+            onDevicesChanged(connectedDevices)
+            cameraHelper?.selectDevice(device)
         }
 
-        override fun onConnect(
-            device: UsbDevice,
-            ctrlBlock: USBMonitor.UsbControlBlock,
-            createNew: Boolean
-        ) {
+        override fun onDeviceOpen(device: UsbDevice, isFirstOpen: Boolean) {
             if (!isUvcDevice(device)) return
-            openCamera(ctrlBlock)
+            cameraHelper?.openCamera()
         }
 
-        override fun onDisconnect(device: UsbDevice, ctrlBlock: USBMonitor.UsbControlBlock) {
-            closeCamera()
-            onDevicesChanged(connectedDevices)
-            onDisconnected()
-        }
-
-        override fun onDettach(device: UsbDevice) {
-            closeCamera()
-            onDevicesChanged(connectedDevices)
-            onDisconnected()
-        }
-
-        override fun onCancel(device: UsbDevice) {
-            onDisconnected()
-        }
-    }
-
-    fun start() {
-        usbMonitor = USBMonitor(context, deviceListener)
-        usbMonitor?.register()
-        refresh()
-    }
-
-    fun refresh() {
-        val list = connectedDevices
-        onDevicesChanged(list)
-        if (list.isNotEmpty() && !isOpen) {
-            usbMonitor?.requestPermission(list.first())
-        }
-    }
-
-    fun selectDevice(index: Int) {
-        val list = connectedDevices
-        if (index in list.indices) {
-            closeCamera()
-            usbMonitor?.requestPermission(list[index])
-        }
-    }
-
-    private fun openCamera(ctrlBlock: USBMonitor.UsbControlBlock) {
-        synchronized(lock) {
-            closeCameraLocked()
+        override fun onCameraOpen(device: UsbDevice) {
+            val helper = cameraHelper ?: return
             try {
-                val cam = UVCCamera()
-                cam.open(ctrlBlock)
-                try {
-                    cam.setPreviewSize(
-                        LaserSettings.W, LaserSettings.H,
-                        UVCCamera.FRAME_FORMAT_MJPEG
-                    )
-                } catch (_: IllegalArgumentException) {
-                    cam.setPreviewSize(
-                        UVCCamera.DEFAULT_PREVIEW_WIDTH,
-                        UVCCamera.DEFAULT_PREVIEW_HEIGHT,
-                        UVCCamera.DEFAULT_PREVIEW_MODE
-                    )
+                val list = helper.supportedSizeList ?: emptyList()
+                val target = list.firstOrNull {
+                    it.width == LaserSettings.W && it.height == LaserSettings.H
+                } ?: list.firstOrNull {
+                    it.type == UVCCamera.FRAME_FORMAT_MJPEG
+                } ?: list.firstOrNull()
+
+                if (target != null) {
+                    helper.previewSize = target
+                    currentWidth = target.width
+                    currentHeight = target.height
+                } else {
+                    val ps = helper.previewSize
+                    if (ps != null) {
+                        currentWidth = ps.width
+                        currentHeight = ps.height
+                    }
                 }
 
-                val frameSize = cam.previewSize
-                val pw = frameSize?.width ?: 640
-                val ph = frameSize?.height ?: 480
-
-                cam.setFrameCallback({ buffer: ByteBuffer ->
-                    val bytes = ByteArray(buffer.remaining())
-                    buffer.get(bytes)
+                helper.setFrameCallback({ buffer: ByteBuffer ->
+                    val pw = currentWidth
+                    val ph = currentHeight
+                    val expected = pw * ph * 3 / 2
+                    val remaining = buffer.remaining()
+                    if (remaining < expected) return@setFrameCallback
+                    val bytes = ByteArray(expected)
+                    buffer.get(bytes, 0, expected)
                     val nv21 = Mat(ph + ph / 2, pw, CvType.CV_8UC1)
                     nv21.put(0, 0, bytes)
                     val bgr = Mat()
@@ -132,39 +90,73 @@ class OtgCameraManager(
                     }
                 }, UVCCamera.PIXEL_FORMAT_NV21)
 
-                cam.startPreview()
-                uvcCamera = cam
+                helper.startPreview()
                 isOpen = true
             } catch (_: Exception) {
                 isOpen = false
                 onDisconnected()
             }
         }
+
+        override fun onCameraClose(device: UsbDevice) {
+            isOpen = false
+        }
+
+        override fun onDeviceClose(device: UsbDevice) {
+            isOpen = false
+            onDisconnected()
+        }
+
+        override fun onDetach(device: UsbDevice) {
+            isOpen = false
+            onDevicesChanged(connectedDevices)
+            onDisconnected()
+        }
+
+        override fun onCancel(device: UsbDevice) {
+            isOpen = false
+            onDisconnected()
+        }
+    }
+
+    fun start() {
+        cameraHelper = CameraHelper().apply {
+            setStateCallback(stateCallback)
+        }
+        refresh()
+    }
+
+    fun refresh() {
+        val list = connectedDevices
+        onDevicesChanged(list)
+        if (list.isNotEmpty() && !isOpen) {
+            cameraHelper?.selectDevice(list.first())
+        }
+    }
+
+    fun selectDevice(index: Int) {
+        val list = connectedDevices
+        if (index in list.indices) {
+            closeCamera()
+            cameraHelper?.selectDevice(list[index])
+        }
     }
 
     fun closeCamera() {
-        synchronized(lock) {
-            closeCameraLocked()
-        }
-    }
-
-    private fun closeCameraLocked() {
         try {
-            uvcCamera?.stopPreview()
-            uvcCamera?.destroy()
+            cameraHelper?.stopPreview()
+            cameraHelper?.closeCamera()
         } catch (_: Exception) {
         }
-        uvcCamera = null
         isOpen = false
     }
 
     fun release() {
         closeCamera()
         try {
-            usbMonitor?.unregister()
-            usbMonitor?.destroy()
+            cameraHelper?.release()
         } catch (_: Exception) {
         }
-        usbMonitor = null
+        cameraHelper = null
     }
 }
