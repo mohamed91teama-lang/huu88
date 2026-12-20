@@ -1,6 +1,8 @@
 package com.mteama.laserguide
 
+import android.Manifest
 import android.app.AlertDialog
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.media.AudioManager
 import android.media.ToneGenerator
@@ -10,6 +12,7 @@ import android.view.View
 import android.view.WindowManager
 import android.widget.*
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import com.mteama.laserguide.databinding.ActivityMainBinding
 import com.mteama.laserguide.databinding.DialogPasswordBinding
@@ -28,14 +31,20 @@ class MainActivity : AppCompatActivity() {
     private lateinit var binding: ActivityMainBinding
     private lateinit var settings: LaserSettings
     private lateinit var processor: LaserProcessor
-    private lateinit var otgCamera: OtgCameraManager
+    private var otgCamera: OtgCameraManager? = null
 
     private var settingsVisible = false
     private var settingsUnlocked = false
     private var toneGen: ToneGenerator? = null
     private val processing = AtomicBoolean(false)
+    private var ignoreSpinnerSelect = false
+    private var lastCamStatus = "Waiting for CAMERA permission..."
 
     private val sliderLabels = mutableListOf<Pair<TextView, String>>()
+
+    companion object {
+        private const val REQ_CAMERA = 1001
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -60,7 +69,46 @@ class MainActivity : AppCompatActivity() {
 
         setupControls()
         retranslate()
-        showNoCamera("no_cam")
+        showNoCamera("no_cam", lastCamStatus)
+
+        // Android 9+ requires runtime CAMERA permission to open USB OTG (UVC) cameras
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
+            == PackageManager.PERMISSION_GRANTED
+        ) {
+            startOtgCamera()
+        } else {
+            ActivityCompat.requestPermissions(
+                this,
+                arrayOf(Manifest.permission.CAMERA),
+                REQ_CAMERA
+            )
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_CAMERA) {
+            if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+                startOtgCamera()
+            } else {
+                lastCamStatus = "CAMERA permission denied"
+                showNoCamera("no_cam", lastCamStatus)
+                Toast.makeText(this, "لازم توافق على صلاحية الكاميرا لتشغيل OTG", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    private fun startOtgCamera() {
+        if (otgCamera != null) {
+            otgCamera?.refresh()
+            return
+        }
+        lastCamStatus = "Searching for OTG camera..."
+        showNoCamera("no_cam", lastCamStatus)
 
         otgCamera = OtgCameraManager(
             context = this,
@@ -77,10 +125,19 @@ class MainActivity : AppCompatActivity() {
                 }
             },
             onDisconnected = {
-                runOnUiThread { showNoCamera("cam_disconnected") }
+                runOnUiThread { showNoCamera("cam_disconnected", lastCamStatus) }
+            },
+            onStatus = { status ->
+                lastCamStatus = status
+                runOnUiThread {
+                    if (otgCamera?.connectedDevices.isNullOrEmpty() || status.contains("error", true) || status.contains("denied", true)) {
+                        showNoCamera("no_cam", status)
+                    }
+                    binding.tvInfo.text = "${t("waiting_cam")}\n$status"
+                }
             }
         )
-        otgCamera.start()
+        otgCamera?.start()
     }
 
     override fun onResume() {
@@ -89,7 +146,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
-        otgCamera.release()
+        otgCamera?.release()
         toneGen?.release()
         super.onDestroy()
     }
@@ -130,13 +187,26 @@ class MainActivity : AppCompatActivity() {
             retranslate()
         }
 
-        binding.btnRefreshOtg.setOnClickListener { otgCamera.refresh() }
+        binding.btnRefreshOtg.setOnClickListener {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
+                != PackageManager.PERMISSION_GRANTED
+            ) {
+                ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.CAMERA), REQ_CAMERA)
+            } else {
+                startOtgCamera()
+            }
+        }
 
         binding.spCamera.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(parent: AdapterView<*>?, view: View?, pos: Int, id: Long) {
-                if (otgCamera.connectedDevices.isNotEmpty()) {
+                if (ignoreSpinnerSelect) {
+                    ignoreSpinnerSelect = false
+                    return
+                }
+                val cam = otgCamera ?: return
+                if (cam.connectedDevices.isNotEmpty()) {
                     settings.cameraIdx = pos
-                    otgCamera.selectDevice(pos)
+                    cam.selectDevice(pos)
                 }
             }
             override fun onNothingSelected(parent: AdapterView<*>?) {}
@@ -174,7 +244,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.btnCalibrate.setOnClickListener {
-            if (otgCamera.connectedDevices.isEmpty()) {
+            if (otgCamera?.connectedDevices.isNullOrEmpty()) {
                 binding.btnCalibrate.text = t("calib_no_cam")
                 binding.btnCalibrate.setTextColor(ContextCompat.getColor(this, R.color.status_err))
                 binding.btnCalibrate.postDelayed({ restoreCalibBtn() }, 1800)
@@ -302,6 +372,7 @@ class MainActivity : AppCompatActivity() {
         } else {
             listOf("OTG Camera 0 (Waiting...)")
         }
+        ignoreSpinnerSelect = true
         val adapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, items)
         adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
         binding.spCamera.adapter = adapter
@@ -405,7 +476,6 @@ class MainActivity : AppCompatActivity() {
             toneGen?.startTone(ToneGenerator.TONE_PROP_BEEP, 120)
         }
 
-        // Convert processed BGR frame -> Bitmap
         val rgba = Mat()
         Imgproc.cvtColor(out.frameBgr, rgba, Imgproc.COLOR_BGR2RGBA)
         val bmp = Bitmap.createBitmap(rgba.cols(), rgba.rows(), Bitmap.Config.ARGB_8888)
@@ -413,7 +483,6 @@ class MainActivity : AppCompatActivity() {
         rgba.release()
         out.frameBgr.release()
 
-        // Convert mask preview -> Bitmap
         val maskRgba = Mat()
         Imgproc.cvtColor(out.maskSmall, maskRgba, Imgproc.COLOR_GRAY2RGBA)
         val maskBmp = Bitmap.createBitmap(maskRgba.cols(), maskRgba.rows(), Bitmap.Config.ARGB_8888)
@@ -440,20 +509,21 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun showNoCamera(key: String) {
+    private fun showNoCamera(key: String, detail: String = "") {
         val W = LaserSettings.W
         val H = LaserSettings.H
         val frame = Mat.zeros(H, W, CvType.CV_8UC3)
         val msg = Translations.t("en", key)
         Imgproc.putText(
-            frame, msg, Point((W / 2 - 150).toDouble(), (H / 2).toDouble()),
+            frame, msg, Point((W / 2 - 170).toDouble(), (H / 2).toDouble()),
             Imgproc.FONT_HERSHEY_SIMPLEX, 1.1, Scalar(60.0, 60.0, 220.0), 2, Imgproc.LINE_AA
         )
-        Imgproc.putText(
-            frame, "Plug USB OTG Camera  |  Settings >> Camera",
-            Point((W / 2 - 220).toDouble(), (H / 2 + 40).toDouble()),
-            Imgproc.FONT_HERSHEY_SIMPLEX, 0.6, Scalar(160.0, 160.0, 160.0), 1, Imgproc.LINE_AA
-        )
+        if (detail.isNotEmpty()) {
+            Imgproc.putText(
+                frame, detail, Point((W / 2 - 220).toDouble(), (H / 2 + 45).toDouble()),
+                Imgproc.FONT_HERSHEY_SIMPLEX, 0.65, Scalar(0.0, 217.0, 255.0), 1, Imgproc.LINE_AA
+            )
+        }
         val rgba = Mat()
         Imgproc.cvtColor(frame, rgba, Imgproc.COLOR_BGR2RGBA)
         val bmp = Bitmap.createBitmap(W, H, Bitmap.Config.ARGB_8888)
@@ -461,6 +531,6 @@ class MainActivity : AppCompatActivity() {
         frame.release()
         rgba.release()
         binding.ivCanvas.setImageBitmap(bmp)
-        binding.tvInfo.text = t("waiting_cam")
+        binding.tvInfo.text = if (detail.isNotEmpty()) "${t("waiting_cam")}\n$detail" else t("waiting_cam")
     }
 }
