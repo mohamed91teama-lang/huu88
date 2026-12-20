@@ -60,5 +60,5 @@ dependencies {
 
     // USB OTG (UVC) Camera support (Auto G)
     // Provides UVCCamera / USBMonitor for external USB cameras over OTG
-    implementation("com.github.shiyinghan:UVCAndroid:1.0.9")
+    implementation("com.herohan:UVCAndroid:1.0.13")
 }
